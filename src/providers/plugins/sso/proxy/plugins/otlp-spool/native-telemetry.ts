@@ -1,4 +1,5 @@
-import { appendFile, copyFile, mkdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, readFile, stat, truncate, unlink, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from '@/utils/atomic-write.js';
 import { getErrorMessage } from '@/utils/errors.js';
 import { logger } from '@/utils/logger.js';
 import { sanitizeLogArgs } from '@/utils/security.js';
@@ -404,7 +405,9 @@ async function reduceStreamTail(sessionId: string, stream: OtelStream | OtelJson
       if (extra.length > 0) await appendFile(temp, extra, { mode: 0o600 });
       covered = now;
     }
-    await rename(temp, path);
+    // On Windows a stream file held open for a moment (an antivirus scan) fails the rename with EPERM, EACCES or EBUSY:
+    // tried again, so a transient error does not discard the whole unsent tail.
+    await renameWithRetry(temp, path);
     moveTailOffsets(status, stream, (offset) => cursor + Buffer.byteLength(reduceNdjson(tail.subarray(0, offset - cursor).toString('utf8'))));
   } catch (err) {
     await unlink(temp).catch(() => undefined);

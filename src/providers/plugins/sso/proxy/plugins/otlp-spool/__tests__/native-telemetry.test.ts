@@ -13,6 +13,8 @@ const state = vi.hoisted(() => ({
   /** Runs once right after the next `copyFile` (a producer appending while a rewrite is in progress). */
   afterCopy: undefined as undefined | (() => Promise<void>),
   failRename: false,
+  /** The next this many renames reject with EBUSY (a file another process holds open for a moment, on Windows). */
+  renameBusy: 0,
   /** `stat` of a path that ends with this rejects with EACCES. */
   unstatable: '',
   failOpen: false,
@@ -51,6 +53,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }) as typeof actual.open,
     rename: ((...args: Parameters<typeof actual.rename>) => {
       if (state.failRename) return Promise.reject(Object.assign(new Error('EIO: simulated rename failure'), { code: 'EIO' }));
+      if (state.renameBusy > 0) {
+        state.renameBusy -= 1;
+        return Promise.reject(Object.assign(new Error('EBUSY: simulated busy target'), { code: 'EBUSY' }));
+      }
       return actual.rename(...args);
     }) as typeof actual.rename,
   };
@@ -101,6 +107,7 @@ describe('native telemetry under the reduction decision', () => {
     vi.stubEnv('CODEMIE_HOME', home);
     state.afterCopy = undefined;
     state.failRename = false;
+    state.renameBusy = 0;
     state.unstatable = '';
     state.failOpen = false;
     state.afterHeldRead = undefined;
@@ -455,6 +462,28 @@ describe('native telemetry under the reduction decision', () => {
       expect(status.cursors.logsJson).toBe(Buffer.byteLength(raw));
       expect(status.lastLoss).toMatchObject({ reason: 'native_unreduced_discard', stream: 'logsJson', bytes: Buffer.byteLength(raw) });
       expect(await names()).not.toContain(`${SESSION}.otel_logs.ndjson.reducing`);
+    });
+
+    it('tries a rename that Windows refuses for a moment again, and keeps the tail reduced with no loss', async () => {
+      const { reduceUnforwardedNativeLocked } = await modules();
+      const raw = nativeLine('busy');
+      const status = await spoolWith('otel_logs.ndjson', '', raw, 'logsJson');
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      state.renameBusy = 2;
+
+      try {
+        await reduceUnforwardedNativeLocked(SESSION, status);
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
+
+      expect(state.renameBusy).toBe(0);
+      expect(status.lastLoss).toBeUndefined();
+      expect(status.cursors.logsJson).toBe(0);
+      const text = await readFile(at('otel_logs.ndjson'), 'utf-8');
+      expect(text).toContain('busy');
+      expect(text).not.toContain(SECRET);
     });
 
     it('records the loss of a tail it cannot open, instead of taking it for empty', async () => {
