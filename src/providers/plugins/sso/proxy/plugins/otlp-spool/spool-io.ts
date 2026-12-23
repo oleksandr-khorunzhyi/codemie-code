@@ -20,7 +20,7 @@ import {
 import { readOrCreateEpoch } from './epoch.js';
 import { warnConflictStarted, warnDiscardOnce, warnNoProjectDiscardOnce } from './spool-warnings.js';
 import { fileExists, hooksFileState, readHookProjectNames, readHookReduction, readRange } from './spool-files.js';
-import { appendNativeLocked, holdOrSettleReductionLocked, reduceUnforwardedNativeLocked, reductionDecided, settleHeldNativeSafelyLocked } from './native-telemetry.js';
+import { appendNativeLocked, holdOrSettleReductionLocked, reduceUnforwardedNativeLocked, reductionDecided, scanHookReductionLocked, settleHeldNativeSafelyLocked } from './native-telemetry.js';
 
 export { forwarderIdentity, pendingHooksMarkedLocked } from './spool-evidence.js';
 export { appendNativeTelemetry, holdOrSettleReductionLocked, settleHeldNativeLocked } from './native-telemetry.js';
@@ -42,6 +42,7 @@ export async function resolveLegacyProjectLocked(
   applyProjectDecision(status, decideProject(await readHookProjectNames(sessionId), status));
   if (await readHookReduction(sessionId)) status.reduction = true;
   status.projectScanned = true;
+  status.reductionScanned = true;
   if (!hadConflict && status.projectConflict) warnConflictStarted(sessionId, status);
 }
 
@@ -334,6 +335,19 @@ export async function appendSpool(
           status.projectScanned = true;
         }
       }
+      // A project bound by a CLI that never read the stamp (0.17.5-0.17.8 set `projectScanned` on every hooks append and drop
+      // `reductionScanned`): the hooks on disk are read for it once. A file that cannot be read does not fail the append;
+      // it stays unscanned, so the next append or snapshot reads it again.
+      if (!exists) {
+        status.reductionScanned = true;
+      } else if (!reductionDecided(status)) {
+        try {
+          if (await readHookReduction(sessionId)) status.reduction = true;
+          status.reductionScanned = true;
+        } catch (err) {
+          logger.debug('[otlp-spool] hooks file not scanned for the reduction stamp', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
+        }
+      }
       const hadConflict = Boolean(status.projectConflict);
       applyProjectDecision(status, decideProject(projectNames, status), sizeBefore);
       if (reduced) status.reduction = true;
@@ -402,6 +416,8 @@ export async function appendSpool(
  */
 async function reductionFieldLocked(sessionId: string, status: SessionStatus, now: number = Date.now()): Promise<{ reduction?: 'on' | 'unbound' }> {
   if (status.reduction) return { reduction: 'on' };
+  await scanHookReductionLocked(sessionId, status);
+  if (status.reduction) return { reduction: 'on' };
   if (reductionDecided(status)) return {};
   const decision = await holdOrSettleReductionLocked(sessionId, status, now);
   return decision === 'off' ? {} : { reduction: decision };
@@ -443,7 +459,7 @@ export async function snapshotPendingBytes(
     if (!bytes) return null;
     const decision = await reductionFieldLocked(sessionId, status);
     if (!wasReduced && status.reduction) {
-      // The hold settled to `on` and rewrote the stream tail: read again, so the bytes and the cursor match the file.
+      // The stamp read or the settled hold turned it `on` and rewrote the stream tail: read again, so the bytes and the cursor match the file.
       cursor = status.cursors[stream];
       bytes = await readRange(sessionId, stream, cursor, limit === undefined ? undefined : cursor + limit);
       if (!bytes) return null;
@@ -559,7 +575,7 @@ export async function snapshotPendingNdjsonRecords(
     if (lastNewline < 0) return null;
     const decision = await reductionFieldLocked(sessionId, status);
     if (!wasReduced && status.reduction) {
-      // The hold settled to `on` and rewrote the stream tail: read again, so the records and the cursor match the file.
+      // The stamp read or the settled hold turned it `on` and rewrote the stream tail: read again, so the records and the cursor match the file.
       cursor = status.cursors[stream];
       pending = await readRange(sessionId, stream, cursor, gate.limit);
       if (!pending || pending.lastIndexOf(NEWLINE) < 0) return null;

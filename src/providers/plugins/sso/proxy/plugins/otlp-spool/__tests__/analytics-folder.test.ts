@@ -369,6 +369,20 @@ describe('sweepToFolder', () => {
       expect(spoolFilesOf('pre')).toEqual([]);
     });
 
+    it('a stamped one whose project an older CLI bound without reading the stamp is moved reduced', async () => {
+      const m = await modules();
+      writeRaw('old', true);
+      // CLIs 0.17.5-0.17.8 set `projectScanned` on every hooks append and never read the stamp.
+      await m.writeStatus('old', { ...m.createStatus(), project: 'A', projectScanned: true });
+      age('old');
+      past();
+
+      await m.sweepToFolder();
+
+      expect(folderText('old.otel_logs.jsonl')).not.toContain('acme');
+      expect(linesWithIds('old.otel_logs.jsonl')).toHaveLength(1);
+    });
+
     it('an unstamped one is scanned at the move and its native telemetry moved whole', async () => {
       const m = await modules();
       writeRaw('pre', false);

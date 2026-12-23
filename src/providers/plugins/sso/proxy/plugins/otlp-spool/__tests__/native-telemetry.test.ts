@@ -259,6 +259,82 @@ describe('native telemetry under the reduction decision', () => {
     expect(await names()).not.toContain(`${SESSION}.otel_logs.ndjson`);
   });
 
+  describe('a project bound by a CLI that never read the stamp', () => {
+    /**
+     * What CLIs 0.17.5-0.17.8 leave after storing a stamped hook: the hook in the file, the project bound, `projectScanned`
+     * set, no `reduction` and no `reductionScanned` (they ignore the stamp and drop the field they do not know).
+     */
+    async function storedByOlderCli(): Promise<void> {
+      const { appendSpool, readStatus, writeStatus } = await modules();
+      await appendSpool(SESSION, 'hooks', plainHook, ['A']);
+      await appendFile(at('hooks.ndjson'), stampedHook);
+      const status = await readStatus(SESSION);
+      delete status!.reductionScanned;
+      await writeStatus(SESSION, status!);
+    }
+
+    it('reads the stamp on disk before it stores native data, and stores it reduced', async () => {
+      await storedByOlderCli();
+      const { appendNativeTelemetry, readStatus } = await modules();
+
+      expect(await appendNativeTelemetry(SESSION, 'logsJson', nativeLine())).toBe('stored');
+
+      const stored = await readFile(at('otel_logs.ndjson'), 'utf-8');
+      expect(stored).not.toContain(SECRET);
+      expect(stored).toContain('review');
+      expect(await readStatus(SESSION)).toMatchObject({ reduction: true, reductionScanned: true });
+    });
+
+    it('reduces the raw tail stored meanwhile before a snapshot sends it', async () => {
+      await storedByOlderCli();
+      await writeFile(at('otel_logs.ndjson'), nativeLine());
+      const { snapshotPendingNdjsonRecords } = await modules();
+
+      const batch = await snapshotPendingNdjsonRecords(SESSION, 'logsJson');
+
+      expect(batch?.reduction).toBe('on');
+      expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).not.toContain(SECRET);
+    });
+
+    it('turns the session on when the next hooks batch with a project carries no stamp itself', async () => {
+      await storedByOlderCli();
+      const { appendSpool, readStatus } = await modules();
+
+      await appendSpool(SESSION, 'hooks', plainHook, ['A']);
+
+      expect(await readStatus(SESSION)).toMatchObject({ reduction: true, reductionScanned: true });
+    });
+
+    it('keeps an unstamped session off, as on main', async () => {
+      const { appendSpool, appendNativeTelemetry, readStatus, writeStatus } = await modules();
+      await appendSpool(SESSION, 'hooks', plainHook, ['A']);
+      const status = await readStatus(SESSION);
+      delete status!.reductionScanned;
+      await writeStatus(SESSION, status!);
+
+      expect(await appendNativeTelemetry(SESSION, 'logsJson', nativeLine())).toBe('stored');
+
+      expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).toContain(SECRET);
+      expect((await readStatus(SESSION))?.reductionScanned).toBe(true);
+    });
+
+    it('holds native data while the hooks file cannot be read, and reads it again later', async () => {
+      const { appendNativeTelemetry, createStatus, readStatus, writeStatus } = await modules();
+      await mkdir(at('hooks.ndjson'), { recursive: true });
+      await writeStatus(SESSION, { ...createStatus(), project: 'A', projectScanned: true });
+
+      expect(await appendNativeTelemetry(SESSION, 'logsJson', nativeLine())).toBe('held');
+      expect((await readStatus(SESSION))?.reductionScanned).toBeUndefined();
+
+      await rm(at('hooks.ndjson'), { recursive: true });
+      await writeFile(at('hooks.ndjson'), stampedHook);
+      expect(await appendNativeTelemetry(SESSION, 'logsJson', nativeLine())).toBe('stored');
+      const stored = await readFile(at('otel_logs.ndjson'), 'utf-8');
+      expect(stored).not.toContain(SECRET);
+      expect(stored.trim().split('\n')).toHaveLength(2);
+    });
+  });
+
   describe('reduceUnforwardedNativeLocked', () => {
     /** A spool with one native stream file, `prefix` forwarded (the cursor at its end) and `tail` not. */
     async function spoolWith(extension: string, prefix: string | Buffer, tail: string | Buffer, stream: 'logsJson' | 'logs') {

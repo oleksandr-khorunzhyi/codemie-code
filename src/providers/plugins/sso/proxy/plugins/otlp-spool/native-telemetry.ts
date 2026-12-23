@@ -21,7 +21,7 @@ import { createStatus, readStatus, readStatusState, writeStatus, type SessionSta
 import { applyReductionMarker, ensureReductionMarker } from './reduction-marker.js';
 import { heldRetentionMs } from './spool-config.js';
 import { readOrCreateEpoch } from './epoch.js';
-import { fileExists, fileMayExist, readExactRange } from './spool-files.js';
+import { fileExists, fileMayExist, readExactRange, readHookReduction } from './spool-files.js';
 import { acquireForwardLock, withHeldLock } from './forward-lock.js';
 import { localSpoolRoot, moveMarkerExists } from './analytics-folder-paths.js';
 import { reduceOtlpJsonRecord } from './otlp-json-reduction.js';
@@ -64,14 +64,36 @@ export async function appendNativeLocked(sessionId: string, stream: SpoolStream,
 }
 
 /**
- * The one rule for "a decision exists" (no stamp is on `status.reduction`): a hook was scanned for a project
- * (`projectScanned`) or, with no project, for its stamp (`reductionScanned`, set by every hooks append that scanned the
- * session's hooks), or the bounded hold settled (`reductionSettled`). Shared by the native intake and the forwarder's
- * snapshots, so a session never counts as undecided for one and decided for the other: the forwarder's hold would
- * otherwise settle it fail-closed to `on` over raw native data stored under `off`.
+ * The one rule for "a decision exists" (no stamp is on `status.reduction`): the session's hooks were read for the stamp
+ * (`reductionScanned`, set by every hooks append of this version) or the bounded hold settled (`reductionSettled`).
+ * `projectScanned` alone is no decision: CLIs 0.17.5-0.17.8 set it on every hooks append without reading the stamp
+ * (`scanHookReductionLocked` reads it). Shared by the native intake and the forwarder's snapshots, so a session never
+ * counts as undecided for one and decided for the other: the forwarder's hold would otherwise settle it fail-closed to
+ * `on` over raw native data stored under `off`.
  */
 export function reductionDecided(status: SessionStatus): boolean {
-  return Boolean(status.projectScanned || status.reductionScanned || status.reductionSettled);
+  return Boolean(status.reductionScanned || status.reductionSettled);
+}
+
+/**
+ * A session whose hooks a project bind took without reading their stamp: CLIs 0.17.5-0.17.8 set `projectScanned` on every
+ * hooks append, never read `analytics_reduction`, and drop `reductionScanned` when they rewrite the status. Reads the hooks
+ * on disk once and persists `reductionScanned`, with `reduction` when one is stamped; turned on, the unforwarded native
+ * tail stored raw is reduced first, before the status is written. A hooks file that cannot be read leaves the session
+ * unscanned, so it counts as undecided (held, never sent raw) and is read again by the next caller. Caller holds the
+ * session lock and has `status` as it is persisted.
+ */
+export async function scanHookReductionLocked(sessionId: string, status: SessionStatus): Promise<void> {
+  if (status.reduction || reductionDecided(status) || !status.projectScanned) return;
+  try {
+    if (await readHookReduction(sessionId)) status.reduction = true;
+  } catch (err) {
+    logger.debug('[otlp-spool] hooks file not scanned for the reduction stamp', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
+    return;
+  }
+  status.reductionScanned = true;
+  if (status.reduction) await reduceUnforwardedNativeLocked(sessionId, status);
+  await writeStatus(sessionId, status);
 }
 
 /**
@@ -212,6 +234,7 @@ export async function appendNativeTelemetry(
     const existing = await readStatus(sessionId);
     const status = existing ?? (await newNativeStatus(sessionId));
     if (!existing) await writeStatus(sessionId, status);
+    await scanHookReductionLocked(sessionId, status);
     // What waited before this piece is released first, so the stream keeps its order.
     await settleHeldNativeSafelyLocked(sessionId, status);
 
@@ -254,6 +277,7 @@ async function removeSettledHeld(path: string): Promise<void> {
 export async function settleHeldNativeLocked(sessionId: string, status: SessionStatus, now: number = Date.now()): Promise<void> {
   if (!(await hasHeldNative(sessionId))) return;
 
+  await scanHookReductionLocked(sessionId, status);
   let decision = nativeDecision(status);
   if (decision === 'unbound') decision = await holdOrSettleReductionLocked(sessionId, status, now);
   if (decision === 'unbound') return;
