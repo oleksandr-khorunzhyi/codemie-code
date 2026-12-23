@@ -4,6 +4,7 @@
  * @group unit
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import { appendNativeTelemetry } from '../native-telemetry.js';
 import { appendSpool } from '../spool-io.js';
 import { createStatus, readStatus, writeStatus } from '../session-status.js';
 import { processSessionTick } from '../tick-processor.js';
+import { acquireForwardLock } from '../forward-lock.js';
 
 const SESSION = 'sess-1';
 const SECRET = 'echo private';
@@ -139,5 +141,72 @@ describe('reduction turned on during this process\'s own send', () => {
 
     expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).not.toContain(SECRET);
     expect((await readStatus(SESSION))?.nativeRewriteOwed).toBeUndefined();
+  });
+
+  it('owes the rewrite when another process is sending, and that process runs it when its send ends', async () => {
+    await appendSpool(SESSION, 'hooks', hook('agent.session.start'), ['A']);
+    for (const marker of ['one', 'two', 'three']) await appendNativeTelemetry(SESSION, 'logsJson', nativeLine(marker));
+    // A second module instance stands in for another proxy: its own in-process state, the same spool and forward lock.
+    vi.resetModules();
+    const other = await import('../tick-processor.js');
+    let owedDuringSend = false;
+    duringFirstSend = async () => {
+      await turnOn();
+      owedDuringSend = existsSync(at('rewrite-owed'));
+      // The file is not rewritten under the sender's offsets.
+      expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).toContain(SECRET);
+    };
+
+    await other.processSessionTick(SESSION, credentials);
+
+    expect(owedDuringSend).toBe(true);
+    expect(existsSync(at('rewrite-owed'))).toBe(false);
+    const status = await readStatus(SESSION);
+    expect(status?.cursors.logsJson).toBe(Buffer.byteLength(nativeLine('one')));
+    const tail = (await readFile(at('otel_logs.ndjson'))).subarray(status!.cursors.logsJson).toString();
+    expect(tail).not.toContain(SECRET);
+
+    await processSessionTick(SESSION, credentials);
+
+    expect(sent.slice(1).join('')).not.toContain(SECRET);
+    expect(sent.map((body) => /sess-1-(\w+)/.exec(body)?.[1])).toEqual(['one', 'two', 'three']);
+    expect((await readStatus(SESSION))?.lastLoss).toBeUndefined();
+  });
+
+  it('keeps the owed rewrite when an older CLI rewrites the status, and the next tick runs it before it reads', async () => {
+    await appendSpool(SESSION, 'hooks', hook('agent.session.start'), ['A']);
+    for (const marker of ['one', 'two']) await appendNativeTelemetry(SESSION, 'logsJson', nativeLine(marker));
+    const held = await acquireForwardLock(SESSION, { mode: 'try' });
+    expect(held).not.toBeNull();
+    await turnOn();
+    expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).toContain(SECRET);
+    // An older CLI drops the fields it does not know when it writes the status back.
+    const { nativeRewriteOwed: _owed, reduction: _on, reductionScanned: _scanned, ...older } = (await readStatus(SESSION))!;
+    await writeStatus(SESSION, older);
+    await held!.release();
+    answer = 500;
+    let rawDuringSend: boolean | undefined;
+    duringFirstSend = async () => {
+      rawDuringSend = (await readFile(at('otel_logs.ndjson'), 'utf-8')).includes(SECRET);
+    };
+
+    await processSessionTick(SESSION, credentials);
+
+    expect(rawDuringSend).toBe(false);
+    expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).not.toContain(SECRET);
+    expect(existsSync(at('rewrite-owed'))).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('clears an owed marker beside a session that is off without rewriting anything', async () => {
+    await appendSpool(SESSION, 'hooks', hook('agent.session.start'), ['A']);
+    await appendNativeTelemetry(SESSION, 'logsJson', nativeLine('one'));
+    await writeFile(at('rewrite-owed'), '');
+    answer = 500;
+
+    await processSessionTick(SESSION, credentials);
+
+    expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).toContain(SECRET);
+    expect(existsSync(at('rewrite-owed'))).toBe(false);
   });
 });

@@ -14,6 +14,7 @@ import {
   listSpoolSegments,
   reducingFile,
   reductionMarkerFile,
+  rewriteOwedFile,
   statusFile,
   streamFile,
   withSpoolSegment,
@@ -119,7 +120,10 @@ async function removeOrphanMarkers(): Promise<void> {
         if ((await readStatus(sessionId)) !== null) return;
         if ((await lastActivityMs(await readSpoolState(sessionId, createStatus()))) !== null) return;
         const { mtimeMs } = await stat(reductionMarkerFile(sessionId));
-        if (Date.now() - mtimeMs >= abandonedSessionGraceMs()) await unlink(reductionMarkerFile(sessionId));
+        if (Date.now() - mtimeMs < abandonedSessionGraceMs()) return;
+        // An owed rewrite exists only beside `on`, so it is orphaned with the marker; nothing is left to rewrite.
+        await unlink(rewriteOwedFile(sessionId)).catch(() => undefined);
+        await unlink(reductionMarkerFile(sessionId));
       });
     } catch (err) {
       logger.debug('[otlp-sweep] orphan marker error', ...sanitizeLogArgs({ sessionId, err: err instanceof Error ? err.message : String(err) }));
@@ -198,6 +202,7 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
     ...SPOOL_STREAMS.map((s) => streamFile(sessionId, s)),
     ...OTEL_NATIVE_STREAMS.map((s) => heldFile(sessionId, s)),
     ...OTEL_JSON_STREAMS.map((s) => reducingFile(sessionId, s)), // a crash's leftover of a native tail rewrite
+    rewriteOwedFile(sessionId),
     reductionMarkerFile(sessionId), // before the status: a failed delete leaves a status that still carries the decision, never an orphan marker
     statusFile(sessionId),
   ];

@@ -102,8 +102,9 @@ export interface SessionStatus {
    */
   reductionScanned?: true;
   /**
-   * Reduction turned on while this process was forwarding the session: the unforwarded native tail is still stored raw and
-   * is rewritten when that tick ends, or by the next one (`endNativeForward` in native-telemetry.ts).
+   * Reduction turned on while a tick held the session's forward lock (this process's or another's): the unforwarded native
+   * tail is still stored raw and is rewritten by the holder's `endNativeForward` or the next tick (`runOwedNativeRewrite` in
+   * native-telemetry.ts). Also kept as `<id>.rewrite-owed`, which outlives a status an older CLI rewrites without this field.
    */
   nativeRewriteOwed?: true;
   /**

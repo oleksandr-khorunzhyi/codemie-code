@@ -127,6 +127,12 @@ export const HELD_EXT = '.held';
  * listed suffix: a leftover of a crash is never a session or a stream, and `deleteSession` removes it.
  */
 export const REDUCING_EXT = '.reducing';
+/**
+ * A native tail rewrite is owed (`<id>.rewrite-owed`, an empty file beside the status): reduction turned on while a tick
+ * held the session's forward lock. Not a listed suffix, so CLIs that predate it neither forward, sweep nor rewrite it, and
+ * it outlives a status such a CLI rewrites without `nativeRewriteOwed`.
+ */
+export const REWRITE_OWED_EXT = '.rewrite-owed';
 /** Not a spool artifact: `listSessionIds` and the sweep never see it. */
 export const DESTINATION_EXT = '.destination.json';
 
@@ -151,6 +157,11 @@ export function heldFile(sessionId: string, stream: OtelStream | OtelJsonStream)
 /** The temporary rewrite copy of a JSON native stream: `<id>.<stream-ext>.reducing`. */
 export function reducingFile(sessionId: string, stream: OtelJsonStream): string {
   return streamFile(sessionId, stream) + REDUCING_EXT;
+}
+
+/** The marker of a native tail rewrite still owed: `<id>.rewrite-owed`. */
+export function rewriteOwedFile(sessionId: string): string {
+  return join(spoolRoot(), sessionId + REWRITE_OWED_EXT);
 }
 
 /** The durable reduction marker of a session: `<id>.reduction`. */

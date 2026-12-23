@@ -1,4 +1,4 @@
-import { appendFile, copyFile, mkdir, readFile, rename, stat, truncate, unlink } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises';
 import { getErrorMessage } from '@/utils/errors.js';
 import { logger } from '@/utils/logger.js';
 import { sanitizeLogArgs } from '@/utils/security.js';
@@ -8,6 +8,7 @@ import {
   OTEL_NATIVE_STREAMS,
   REDUCING_EXT,
   heldFile,
+  rewriteOwedFile,
   spoolBaseRoot,
   spoolRoot,
   statusFile,
@@ -412,23 +413,50 @@ async function reduceStreamTail(sessionId: string, stream: OtelStream | OtelJson
 }
 
 /**
+ * Records that the native tail rewrite is owed: on the status (`nativeRewriteOwed`) and as `<id>.rewrite-owed`, which a CLI
+ * that rewrites the status without the field never touches. A marker that cannot be written is a warning: the field still
+ * carries it for this version. Mutates `status` only; the caller writes it.
+ */
+async function oweNativeRewrite(sessionId: string, status: SessionStatus): Promise<void> {
+  status.nativeRewriteOwed = true;
+  try {
+    await writeFile(rewriteOwedFile(sessionId), '', { flag: 'w', mode: 0o600 });
+  } catch (err) {
+    logger.warn('[otlp-spool] owed native rewrite marker not written', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
+  }
+}
+
+/** The rewrite is owed: by the status field, or by the marker (one that cannot be checked counts as there). */
+async function nativeRewriteOwed(sessionId: string, status: SessionStatus): Promise<boolean> {
+  return Boolean(status.nativeRewriteOwed) || (await fileMayExist(rewriteOwedFile(sessionId)));
+}
+
+/** Clears an owed rewrite once it ran. A marker that cannot be removed only repeats the rewrite, which changes nothing. */
+async function clearNativeRewriteOwed(sessionId: string, status: SessionStatus): Promise<void> {
+  delete status.nativeRewriteOwed;
+  await unlink(rewriteOwedFile(sessionId)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') logger.debug('[otlp-spool] owed native rewrite marker not removed', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
+  });
+}
+
+/**
  * A hooks append turned a session's decision from off to on (EPMCDME-19136): native data stored raw under `off` and not
  * forwarded yet must not stay in a stream file an older CLI forwards. Each native stream's tail past its cursor is reduced
  * (`reduceStreamTail`). Runs before the status with `reduction` is written, so a crash repeats it with the retried hooks
- * batch; reducing a reduced record gives it back unchanged. The cross-process forward lock is taken when free: CLIs
- * 0.17.5-0.17.7 read the stream files only inside a tick that holds it (`processSessionTick`), so none starts mid-rewrite.
- * A stream whose tail cannot be rewritten is discarded instead (its cursor to EOF, recorded as `lastLoss`), never left
- * raw. Put off (`nativeRewriteOwed`) while this process forwards the session: the tick acknowledges offsets of the file as
- * it read it. Skipped in the local spool while the session has a move marker (the move reduces as it
- * copies). Mutates `status` only; the
- * caller writes it. Caller holds the session lock.
+ * batch; reducing a reduced record gives it back unchanged. It runs only under the cross-process forward lock: a tick
+ * that holds it acknowledges offsets of the file as it read it, so a rewrite under it would move later bytes under those
+ * offsets. Put off (`oweNativeRewrite`) while this process forwards the session, and while any process holds the lock
+ * (another proxy, or CLIs 0.17.5-0.17.7, which read the stream files only inside a tick that holds it); the holder's
+ * `endNativeForward`, or the next tick of this version (`runOwedNativeRewrite`), runs it. `lockHeld`: the caller holds the
+ * forward lock itself. A stream whose tail cannot be rewritten is discarded instead (its cursor to EOF, recorded as
+ * `lastLoss`), never left raw. Skipped in the local spool while the session has a move marker (the move reduces as it
+ * copies). Mutates `status` only; the caller writes it. Caller holds the session lock.
  */
-export async function reduceUnforwardedNativeLocked(sessionId: string, status: SessionStatus): Promise<void> {
+export async function reduceUnforwardedNativeLocked(sessionId: string, status: SessionStatus, { lockHeld = false }: { lockHeld?: boolean } = {}): Promise<void> {
   if (forwarding.has(statusFile(sessionId))) {
-    status.nativeRewriteOwed = true;
+    await oweNativeRewrite(sessionId, status);
     return;
   }
-  delete status.nativeRewriteOwed;
   // A move in flight holds byte offsets into these files: shortening them would leave its marker and cursors past EOF.
   // Nothing raw is lost by waiting: the move reduces by the session's decision as it copies (`copy` re-reads `reduction`).
   // Only the local spool is moved: a marker left in the folder says nothing of the same session id in the proxy's spool.
@@ -436,7 +464,12 @@ export async function reduceUnforwardedNativeLocked(sessionId: string, status: S
     logger.debug('[otlp-spool] native tail not rewritten: a move of the session is in flight', ...sanitizeLogArgs({ sessionId }));
     return;
   }
-  const lock = await acquireForwardLock(sessionId, { mode: 'try' }).catch(() => null);
+  const lock = lockHeld ? null : await acquireForwardLock(sessionId, { mode: 'try' }).catch(() => null);
+  if (!lockHeld && !lock) {
+    logger.debug('[otlp-spool] native tail rewrite owed: another process holds the forward lock', ...sanitizeLogArgs({ sessionId }));
+    await oweNativeRewrite(sessionId, status);
+    return;
+  }
   try {
     for (const stream of OTEL_NATIVE_STREAMS) {
       try {
@@ -449,6 +482,7 @@ export async function reduceUnforwardedNativeLocked(sessionId: string, status: S
         logger.warn('[otlp-spool] unforwarded native telemetry not reduced; discarded', ...sanitizeLogArgs({ sessionId, stream, bytes, err: getErrorMessage(err) }));
       }
     }
+    await clearNativeRewriteOwed(sessionId, status);
   } finally {
     await lock?.release();
   }
@@ -460,20 +494,28 @@ export function beginNativeForward(sessionId: string): void {
 }
 
 /**
- * This process stopped forwarding the session: runs the rewrite put off meanwhile (or by a tick that crashed), now that
- * every acknowledged offset is on the status. Never throws; a rewrite that fails to be recorded stays owed for the next
- * tick. The caller still holds the forward lock. Takes the session lock: never call while holding it.
+ * Runs a native tail rewrite left owed (by this process's own send, by a reduction that turned on while another process
+ * held the forward lock, or by a tick that crashed) once every acknowledged offset is on the status. Only for a session
+ * that is on: an owed marker beside `off` (a reused session id) is cleared without a rewrite. Never throws; a rewrite
+ * that fails to be recorded stays owed for the next tick. The caller holds the forward lock. Takes the session lock:
+ * never call while holding it.
  */
-export async function endNativeForward(sessionId: string): Promise<void> {
+export async function runOwedNativeRewrite(sessionId: string): Promise<void> {
   try {
     await withSessionLock(sessionId, async () => {
       forwarding.delete(statusFile(sessionId));
       const status = await readStatus(sessionId);
-      if (!status?.nativeRewriteOwed) return;
-      await reduceUnforwardedNativeLocked(sessionId, status);
+      if (!status || !(await nativeRewriteOwed(sessionId, status))) return;
+      if (status.reduction) await reduceUnforwardedNativeLocked(sessionId, status, { lockHeld: true });
+      else await clearNativeRewriteOwed(sessionId, status);
       await writeStatus(sessionId, status);
     });
   } catch (err) {
-    logger.warn('[otlp-spool] native tail not rewritten after the send; retried by the next tick', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
+    logger.warn('[otlp-spool] owed native tail not rewritten; retried by the next tick', ...sanitizeLogArgs({ sessionId, err: getErrorMessage(err) }));
   }
+}
+
+/** This process stopped forwarding the session: runs the rewrite owed meanwhile (`runOwedNativeRewrite`). */
+export async function endNativeForward(sessionId: string): Promise<void> {
+  await runOwedNativeRewrite(sessionId);
 }
