@@ -343,6 +343,77 @@ describe('sweepToFolder', () => {
     });
   });
 
+  describe('native telemetry held after its session was moved, sent the way production sends it (EPMCDME-19136)', () => {
+    const native = JSON.stringify({ resourceLogs: [{ resource: { attributes: [] }, scopeLogs: [{ logRecords: [{ attributes: [
+      { key: 'event.name', value: { stringValue: 'tool_result' } },
+      { key: 'tool_parameters', value: { stringValue: '{"bash_command":"psql acme_bank_prod"}' } },
+    ] }] }] }] });
+
+    /** Moves a session's hooks into the folder, then sends native data through the intake: with no status, it is held. */
+    async function heldAfterMove(sessionId: string, stamped: boolean): Promise<Awaited<ReturnType<typeof modules>>> {
+      const m = await modules();
+      const event = { ...EVENTS(sessionId)[0], ...(stamped ? { analytics_reduction: true } : {}) };
+      await m.appendSpool(sessionId, 'hooks', hookLine(event) + '\n', undefined, { reduced: stamped });
+      age(sessionId);
+      past();
+      await m.sweepToFolder();
+      expect(spoolFilesOf(sessionId)).toEqual([]);
+      vi.setSystemTime(start);
+
+      const { appendNativeTelemetry } = await import('../native-telemetry.js');
+      expect(await appendNativeTelemetry(sessionId, 'logsJson', native + '\n')).toBe('held');
+      expect(spoolFilesOf(sessionId)).toContain(`${sessionId}.otel_logs.ndjson.held`);
+      expect(spoolFilesOf(sessionId)).not.toContain(`${sessionId}.otel_logs.ndjson`);
+      age(sessionId);
+      past();
+      return m;
+    }
+
+    it('of a stamped session is moved reduced by the next sweep, and no spool file is left', async () => {
+      const m = await heldAfterMove('on', true);
+
+      await m.sweepToFolder();
+
+      expect(linesWithIds('on.otel_logs.jsonl')).toHaveLength(1);
+      expect(folderText('on.otel_logs.jsonl')).toContain('tool_result');
+      expect(folderText('on.otel_logs.jsonl')).not.toContain('acme');
+      expect(spoolFilesOf('on')).toEqual([]);
+    });
+
+    it('of an unstamped session is moved whole by the next sweep, and no spool file is left', async () => {
+      const m = await heldAfterMove('off', false);
+
+      await m.sweepToFolder();
+
+      expect(linesWithIds('off.otel_logs.jsonl')).toHaveLength(1);
+      expect(folderText('off.otel_logs.jsonl')).toContain('psql acme_bank_prod');
+      expect(spoolFilesOf('off')).toEqual([]);
+    });
+
+    it('that cannot be settled is kept held, and the session is not moved: no marker, no folder logs', async () => {
+      const m = await heldAfterMove('stuck', true);
+      unreadablePath = join(spoolDir(), 'stuck.otel_logs.ndjson.held');
+      fsCalls.length = 0;
+      try {
+        await m.sweepToFolder();
+      } finally {
+        unreadablePath = undefined;
+      }
+
+      // No move was started: a marker written and removed within the sweep would show here as its removal.
+      expect(fsCalls.filter((call) => call.path.endsWith('stuck.moving'))).toEqual([]);
+      expect(existsSync(join(folderDir(), 'stuck.moving'))).toBe(false);
+      expect(existsSync(join(folderDir(), 'stuck.otel_logs.jsonl'))).toBe(false);
+      expect(spoolFilesOf('stuck')).toContain('stuck.otel_logs.ndjson.held');
+      expect(spoolFilesOf('stuck')).not.toContain('stuck.otel_logs.ndjson');
+
+      await m.sweepToFolder();
+
+      expect(folderText('stuck.otel_logs.jsonl')).not.toContain('acme');
+      expect(spoolFilesOf('stuck')).toEqual([]);
+    });
+  });
+
   describe('a spool hooks file written before the decision was bound in the status (EPMCDME-19108)', () => {
     const native = JSON.stringify({ resourceLogs: [{ resource: { attributes: [] }, scopeLogs: [{ logRecords: [{ attributes: [
       { key: 'tool_parameters', value: { stringValue: '{"bash_command":"psql acme_bank_prod"}' } },
