@@ -455,7 +455,7 @@ async function clearNativeRewriteOwed(sessionId: string, status: SessionStatus):
  * batch; reducing a reduced record gives it back unchanged. It runs only under the cross-process forward lock: a tick
  * that holds it acknowledges offsets of the file as it read it, so a rewrite under it would move later bytes under those
  * offsets. Put off (`oweNativeRewrite`) while this process forwards the session, and while any process holds the lock
- * (another proxy, or CLIs 0.17.5-0.17.7, which read the stream files only inside a tick that holds it); the holder's
+ * (another proxy, or CLIs 0.17.5-0.17.8, which read the stream files only inside a tick that holds it); the holder's
  * `endNativeForward`, or the next tick of this version (`runOwedNativeRewrite`), runs it. `lockHeld`: the caller holds the
  * forward lock itself. A stream whose tail cannot be rewritten is discarded instead (its cursor to EOF, recorded as
  * `lastLoss`), never left raw. Skipped in the local spool while the session has a move marker (the move reduces as it
