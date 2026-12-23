@@ -108,6 +108,12 @@ export interface SessionStatus {
    */
   nativeRewriteOwed?: true;
   /**
+   * This version has reduced the session's unforwarded native tail since it turned on (EPMCDME-19136). A reduced session
+   * without it owes that rewrite (`runOwedNativeRewrite`): one stored raw by an earlier version (a status of 0.17.9 or
+   * 0.17.10, or one an older CLI rewrote without this field), or turned on by the tick's one-time scan of its hooks.
+   */
+  nativeTailReduced?: true;
+  /**
    * Named holds. `session` blocks every stream (provenance: stamp_pending, stamp_invalid, ...); a
    * stream hold tracks a head-of-line proof hold of that stream only. `since` survives restarts.
    */
@@ -433,6 +439,7 @@ function normalizeStatus(raw: unknown): SessionStatus {
   if (source['sendMode'] === 'evidence' || source['sendMode'] === 'legacy') status.sendMode = source['sendMode'];
   if (source['evidenceMarked'] === true) status.evidenceMarked = true;
   if (source['nativeRewriteOwed'] === true) status.nativeRewriteOwed = true;
+  if (source['nativeTailReduced'] === true) status.nativeTailReduced = true;
   if (source['sendCheckpoint'] === true) status.sendCheckpoint = true;
   const intent = parseDestinationIntent(source['destinationIntent']);
   if (intent) status.destinationIntent = intent;

@@ -391,6 +391,8 @@ async function reduceStreamTail(sessionId: string, stream: OtelStream | OtelJson
   // Throws when the tail cannot be read whole: taken for empty, its records would be removed with no loss recorded.
   const tail = await readExactRange(sessionId, stream, cursor, size);
   const reduced = reduceNdjson(tail.toString('utf8'));
+  // Already as `on` stores it (written reduced, or rewritten before): nothing to rewrite, so a repeated check stays a read.
+  if (Buffer.from(reduced).equals(tail)) return;
   const temp = streamFile(sessionId, stream) + REDUCING_EXT; // as `reducingFile`, through the same `streamFile`
   try {
     await copyFile(path, temp);
@@ -429,9 +431,13 @@ async function oweNativeRewrite(sessionId: string, status: SessionStatus): Promi
   }
 }
 
-/** The rewrite is owed: by the status field, or by the marker (one that cannot be checked counts as there). */
+/**
+ * The rewrite is owed: by the status field, by the marker (one that cannot be checked counts as there), or by a reduced
+ * session whose tail this version has not reduced yet (`nativeTailReduced`).
+ */
 async function nativeRewriteOwed(sessionId: string, status: SessionStatus): Promise<boolean> {
-  return Boolean(status.nativeRewriteOwed) || (await fileMayExist(rewriteOwedFile(sessionId)));
+  if (status.nativeRewriteOwed || (status.reduction && !status.nativeTailReduced)) return true;
+  return fileMayExist(rewriteOwedFile(sessionId));
 }
 
 /** Clears an owed rewrite once it ran. A marker that cannot be removed only repeats the rewrite, which changes nothing. */
@@ -486,6 +492,7 @@ export async function reduceUnforwardedNativeLocked(sessionId: string, status: S
       }
     }
     await clearNativeRewriteOwed(sessionId, status);
+    if (status.reduction) status.nativeTailReduced = true;
   } finally {
     await lock?.release();
   }
@@ -498,7 +505,9 @@ export function beginNativeForward(sessionId: string): void {
 
 /**
  * Runs a native tail rewrite left owed (by this process's own send, by a reduction that turned on while another process
- * held the forward lock, or by a tick that crashed) once every acknowledged offset is on the status. Only for a session
+ * held the forward lock, or by a tick that crashed) once every acknowledged offset is on the status, and the first rewrite
+ * of a reduced session whose tail this version has not reduced yet (stored raw before the update, or turned on by the
+ * tick's one-time scan of its hooks, `nativeTailReduced`). A tail already reduced is only read. Only for a session
  * that is on: an owed marker beside `off` (a reused session id) is cleared without a rewrite. Never throws; a rewrite
  * that fails to be recorded stays owed for the next tick. The caller holds the forward lock. Takes the session lock:
  * never call while holding it.

@@ -209,4 +209,56 @@ describe('reduction turned on during this process\'s own send', () => {
     expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).toContain(SECRET);
     expect(existsSync(at('rewrite-owed'))).toBe(false);
   });
+
+  describe('records stored raw before this version met the session reduced', () => {
+    it('reduces the unsent tail of a session an earlier version already bound reduced (0.17.9, 0.17.10)', async () => {
+      await appendSpool(SESSION, 'hooks', hook('agent.session.start'), ['A']);
+      // As 0.17.9 or 0.17.10 left it: reduction bound on the status, the native records stored raw.
+      for (const marker of ['one', 'two']) await writeFile(at('otel_logs.ndjson'), nativeLine(marker), { flag: 'a' });
+      const status = (await readStatus(SESSION))!;
+      await writeStatus(SESSION, { ...status, reduction: true, reductionScanned: true });
+      answer = 500;
+      let rawDuringSend: boolean | undefined;
+      duringFirstSend = async () => {
+        rawDuringSend = (await readFile(at('otel_logs.ndjson'), 'utf-8')).includes(SECRET);
+      };
+
+      await processSessionTick(SESSION, credentials);
+
+      expect(rawDuringSend).toBe(false);
+      const text = await readFile(at('otel_logs.ndjson'), 'utf-8');
+      expect(text).not.toContain(SECRET);
+      expect(text).toContain('two');
+      expect((await readStatus(SESSION))?.nativeTailReduced).toBe(true);
+    });
+
+    it('reduces the unsent tail when the tick\'s one-time scan of the hooks turns the session on', async () => {
+      // Hooks and native records an older daemon stored: a stamped hook, no project bound yet, the records raw.
+      await writeFile(at('hooks.ndjson'), hook('agent.session.start', { analytics_reduction: true }));
+      await writeFile(at('otel_logs.ndjson'), nativeLine('one'));
+      await writeStatus(SESSION, createStatus());
+      answer = 500;
+
+      await processSessionTick(SESSION, credentials);
+
+      expect((await readStatus(SESSION))?.reduction).toBe(true);
+      expect(await readFile(at('otel_logs.ndjson'), 'utf-8')).not.toContain(SECRET);
+    });
+
+    it('only reads a tail that is already reduced, without copying the file again', async () => {
+      await appendSpool(SESSION, 'hooks', hook('agent.session.start', { analytics_reduction: true }), ['A'], { reduced: true });
+      await appendNativeTelemetry(SESSION, 'logsJson', nativeLine('one'));
+      const status = (await readStatus(SESSION))!;
+      // An older CLI rewrote the status without the field: the check runs again.
+      delete status.nativeTailReduced;
+      await writeStatus(SESSION, status);
+      const before = await stat(at('otel_logs.ndjson'));
+      answer = 500;
+
+      await processSessionTick(SESSION, credentials);
+
+      expect((await stat(at('otel_logs.ndjson'))).ino).toBe(before.ino);
+      expect((await readStatus(SESSION))?.nativeTailReduced).toBe(true);
+    });
+  });
 });
